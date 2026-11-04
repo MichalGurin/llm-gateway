@@ -1,0 +1,8 @@
+-r requirements.txt
+
+httpx2>=2.16.0
+grpcio-tools>=1.85.0
+
+# Test runner and async test support.
+pytest>=8.0
+pytest-asyncio>=0.23.0

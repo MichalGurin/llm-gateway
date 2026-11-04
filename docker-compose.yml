@@ -1,0 +1,33 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "8000:8000"
+      - "50051:50051"
+    env_file:
+      - .env.example
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:?Set GATEWAY_API_KEY before starting Compose}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_DEFAULT_MODEL: ${OPENAI_DEFAULT_MODEL:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_DEFAULT_MODEL: ${ANTHROPIC_DEFAULT_MODEL:-}
+      DEFAULT_PROVIDER: ${DEFAULT_PROVIDER:-local}
+      LOCAL_MODEL: ${LOCAL_MODEL:-local-model}
+      LOCAL_BASE_URL: ${LOCAL_BASE_URL:-http://host.docker.internal:8001/v1}
+      DEFAULT_MAX_COMPLETION_TOKENS: ${DEFAULT_MAX_COMPLETION_TOKENS:-1024}
+      MAX_COMPLETION_TOKENS: ${MAX_COMPLETION_TOKENS:-4096}
+      GRPC_ENABLED: ${GRPC_ENABLED:-false}
+      GRPC_BIND_HOST: ${GRPC_BIND_HOST:-127.0.0.1}
+      GRPC_TLS_CERT_FILE: ${GRPC_TLS_CERT_FILE:-}
+      GRPC_TLS_KEY_FILE: ${GRPC_TLS_KEY_FILE:-}
+    volumes:
+      - ./certs:/certs:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - redis
+
+  redis:
+    image: redis:7-alpine
