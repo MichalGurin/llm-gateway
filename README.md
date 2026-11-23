@@ -6,8 +6,10 @@ LLM providers (OpenAI, Anthropic, local open-source models via vLLM).
 - FastAPI app shell with pure-ASGI middleware (request-id, logging)
 - Safety layer: PII redaction + prompt-injection detection
 - Token bucket (Redis-backed w/ in-memory fallback) + token estimation
+- Token budget guard for embedding calls, same as chat completions
 - Provider adapters (OpenAI / Anthropic / vLLM) + smart fallback chain
 - SSE streaming response proxy (content/usage/done frames → OpenAI SSE format)
+- OpenAI-compatible embeddings proxy (`POST /v1/embeddings`) for vector stores / RAG pipelines
 - gRPC + protobuf internal contract (`llm_gateway.GatewayService.ChatCompletion`) with `grpc.aio` server
 - Prometheus metrics for provider requests, latency, token usage, safety, fallbacks and rate limits
 
@@ -62,7 +64,27 @@ The cert directory is mounted read-only into the gateway container.
 - `GET /healthz/readiness` - Kubernetes readiness probe (503 when no configured LLM provider is reachable)
 - `GET /metrics` - Prometheus scrape endpoint
 - `POST /v1/chat/completions` - chat completion proxy (safety + budget gate; SSE when `stream: true`)
+- `POST /v1/embeddings` - OpenAI-compatible embeddings proxy (token budget gate; vectors normalized to OpenAI format)
 - `ChatCompletion` (unary) - internal gRPC contract (`llm_gateway.GatewayService`, port 50051 via `GRPC_ENABLED`)
+
+## Embeddings
+
+`POST /v1/embeddings` accepts the OpenAI embeddings request shape (`model` and `input`
+as a string or a list of strings) and proxies it to the configured OpenAI-compatible
+embeddings backend (OpenAI when `OPENAI_API_KEY` is set, otherwise the local
+OpenAI-compatible server configured via `LOCAL_BASE_URL` / `LOCAL_MODEL`). The response
+uses the OpenAI embeddings format (`object: "list"`, per-item `index` + `embedding`,
+and `usage.prompt_tokens` / `usage.total_tokens`).
+
+Embedding calls pass through the same token bucket and daily token budget gates as
+chat completions (under the `llm:gw:embeddings:<principal>` rate-limit key) and are
+counted in the `llm_gateway_embeddings_requests_total` and
+`llm_gateway_embeddings_tokens_consumed_total` Prometheus metrics. Upstream failures
+raise `ProviderError` and are observable through the existing provider metrics.
+
+This lets retrieval-augmented applications (for example the RAG chain) send both their
+chat completions and embedding requests through a single gateway endpoint instead of
+calling the model servers directly.
 
 Chat requests must contain at least one message. If supplied, `temperature` must be
 finite and between 0 and 2; invalid request values are rejected before contacting a provider.

@@ -6,7 +6,13 @@ from typing import AsyncIterator
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import StreamingResponse
 
-from app.gateway.models import ChatCompletionRequest, ChatCompletionResponse, ChatMessage
+from app.gateway.models import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    EmbeddingsResponse,
+    EmbeddingRequest,
+)
 from app.gateway.providers import ProviderError
 from app.gateway.service import GatewayService
 from app.api.auth import require_api_key
@@ -79,3 +85,19 @@ async def chat_completions(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
     return await service.process_chat_completion(payload, rate_limit_key=rate_limit_key)
+
+
+@router.post("/embeddings", response_model=EmbeddingsResponse)
+async def embeddings(
+    request: Request,
+    payload: EmbeddingRequest,
+    principal_id: str = Depends(require_api_key),
+) -> EmbeddingsResponse:
+    """Proxy an OpenAI-compatible embedding request through the gateway."""
+    service: GatewayService = request.app.state.gateway
+    rate_limit_key = service.build_embeddings_rate_limit_key(principal_id)
+    return await service.create_embeddings(
+        input=payload.input,
+        model=payload.model,
+        rate_limit_key=rate_limit_key,
+    )

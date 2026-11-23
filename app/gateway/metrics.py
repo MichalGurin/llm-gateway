@@ -37,3 +37,13 @@ RATE_LIMITS = Counter(
     "llm_gateway_rate_limit_rejections_total",
     "Rate limit rejections",
 )
+EMBEDDINGS_REQUESTS_TOTAL = Counter(
+    "llm_gateway_embeddings_requests_total",
+    "Total number of embedding gateway requests",
+    ["provider", "outcome"],
+)
+EMBEDDINGS_TOKENS_CONSUMED = Counter(
+    "llm_gateway_embeddings_tokens_consumed_total",
+    "Tokens consumed by embedding gateway requests",
+    ["provider"],
+)

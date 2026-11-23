@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import time
 import uuid
-from typing import AsyncIterator
+from typing import AsyncIterator, Optional, Union
 
 import httpx
 from redis.asyncio import Redis
@@ -14,13 +14,23 @@ from app.config import Settings
 from app.gateway import metrics
 from app.gateway.budget import DailyBudget, InMemoryTokenBucket, TokenBucket, estimate_tokens
 from app.gateway.errors import InvalidRequestError, RateLimitError, SafetyBlockedError
-from app.gateway.models import ChatCompletionRequest, ChatCompletionResponse, ChatMessage, Usage
+from app.gateway.models import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
+    ChatMessage,
+    EmbeddingsResponse,
+    Usage,
+)
 from app.gateway.providers import (
     AnthropicProvider,
+    EmbeddingsProvider,
+    EmbeddingsResult,
     LLMProvider,
     LLMResponse,
     LocalProvider,
+    OpenAIEmbeddingsProvider,
     OpenAIProvider,
+    ProviderError,
     StreamChunk,
     create_http_client,
 )
@@ -59,6 +69,28 @@ class GatewayService:
             redis_client=self.redis_client,
         )
         self.fallback_chain = fallback_chain or self._build_default_chain()
+        self.embeddings_provider = self._build_embeddings_provider()
+
+    def _build_embeddings_provider(self) -> EmbeddingsProvider:
+        """Build the OpenAI-compatible embeddings provider (OpenAI or local)."""
+        timeout = httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0)
+        if self.settings.OPENAI_API_KEY:
+            return OpenAIEmbeddingsProvider(
+                client=self.http_client,
+                api_key=self.settings.OPENAI_API_KEY,
+                base_url=self.settings.OPENAI_BASE_URL,
+                default_model=self.settings.OPENAI_DEFAULT_MODEL or "text-embedding-3-small",
+                timeout=timeout,
+                provider_name="openai",
+            )
+        return OpenAIEmbeddingsProvider(
+            client=self.http_client,
+            api_key="",
+            base_url=self.settings.LOCAL_BASE_URL,
+            default_model=self.settings.LOCAL_MODEL,
+            timeout=timeout,
+            provider_name="local",
+        )
 
     def _build_default_chain(self) -> FallbackChain:
         client = self.http_client
@@ -263,8 +295,57 @@ class GatewayService:
             usage=llm_response.usage or Usage(prompt_tokens=estimated, completion_tokens=0, total_tokens=estimated),
         )
 
+    async def create_embeddings(
+        self,
+        *,
+        input: Union[str, list[str]],
+        model: Optional[str] = None,
+        rate_limit_key: Optional[str] = None,
+    ) -> EmbeddingsResponse:
+        """Embed texts through the configured OpenAI-compatible embeddings provider.
+
+        Applies the same token bucket and daily budget gates as chat completions
+        before forwarding the embedding request upstream.
+        """
+        texts = [input] if isinstance(input, str) else list(input)
+        estimated = estimate_tokens(texts)
+        key = rate_limit_key if rate_limit_key is not None else self.build_embeddings_rate_limit_key("default")
+        if self.settings.RATE_LIMIT_ENABLED:
+            granted = await self.bucket.try_acquire(
+                key=key,
+                needed=estimated,
+                capacity=self.settings.TOKEN_BUCKET_CAPACITY,
+                refill_per_sec=self.settings.TOKEN_REFILL_PER_SEC,
+            )
+            if not granted or not await self.daily_budget.try_consume(key, estimated):
+                metrics.RATE_LIMITS.inc()
+                raise RateLimitError(f"token budget exhausted for rate limit key {key}")
+        try:
+            result = await self.embeddings_provider.create(
+                input=texts,
+                model=model,
+                timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+            )
+        except ProviderError:
+            metrics.EMBEDDINGS_REQUESTS_TOTAL.labels(provider=getattr(self.embeddings_provider, "provider_name", self.embeddings_provider.name), outcome="error").inc()
+            raise
+        metrics.EMBEDDINGS_REQUESTS_TOTAL.labels(provider=result.provider, outcome="success").inc()
+        metrics.EMBEDDINGS_TOKENS_CONSUMED.labels(provider=result.provider).inc(result.usage.total_tokens if result.usage is not None else 0)
+        return EmbeddingsResponse(
+            object="list",
+            model=result.model,
+            data=[
+                {"object": "embedding", "index": index, "embedding": vector}
+                for index, vector in enumerate(result.embeddings)
+            ],
+            usage=result.usage,
+        )
+
     def build_rate_limit_key(self, principal_id: str) -> str:
         return f"llm:gw:chat_completions:{principal_id}"
+
+    def build_embeddings_rate_limit_key(self, principal_id: str) -> str:
+        return f"llm:gw:embeddings:{principal_id}"
 
     def _default_rate_limit_key(self, payload: ChatCompletionRequest) -> str:
         return self.build_rate_limit_key("default")

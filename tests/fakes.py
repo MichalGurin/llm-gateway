@@ -3,7 +3,14 @@
 from typing import AsyncIterator, Iterator, Optional
 
 from app.gateway.models import ChatMessage
-from app.gateway.providers import LLMProvider, LLMResponse, ProviderError, StreamChunk
+from app.gateway.providers import (
+    EmbeddingsProvider,
+    EmbeddingsResult,
+    LLMProvider,
+    LLMResponse,
+    ProviderError,
+    StreamChunk,
+)
 
 
 class FakeProvider(LLMProvider):
@@ -58,3 +65,41 @@ class FakeProvider(LLMProvider):
         for chunk in self.chunks:
             yield chunk
         yield StreamChunk(type="done")
+
+
+class FakeEmbeddingsProvider(EmbeddingsProvider):
+    """Scriptable provider double used to exercise the embeddings pipeline."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "fake-embeddings",
+        result: EmbeddingsResult | None = None,
+        error: ProviderError | None = None,
+    ) -> None:
+        self.name = name
+        self.result = result
+        self.error = error
+        self.calls = 0
+        self.last_input: list[str] = []
+        self.last_model: str | None = None
+
+    async def create(
+        self,
+        *,
+        input: list[str],
+        model: str | None = None,
+        timeout=None,
+    ) -> EmbeddingsResult:
+        self.calls += 1
+        self.last_input = list(input)
+        self.last_model = model
+        if self.error is not None:
+            raise self.error
+        if self.result is not None:
+            return self.result
+        return EmbeddingsResult(
+            embeddings=[[0.1, 0.2, 0.3]],
+            model=model or "fake-embed",
+            provider=self.name,
+        )

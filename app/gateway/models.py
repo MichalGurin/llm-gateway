@@ -1,6 +1,6 @@
 """Request/response models for the chat completions gateway."""
 
-from typing import Any, Optional
+from typing import Any, List, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -28,6 +28,36 @@ class ChatCompletionResponse(BaseModel):
     model: str = ""
     provider: str = ""
     choices: list[dict[str, Any]] = Field(default_factory=list)
+    usage: Optional[Usage] = None
+
+
+class EmbeddingRequest(BaseModel):
+    """Inbound embedding request accepted by the gateway (OpenAI-compatible)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    model: Optional[str] = None
+    input: Union[str, List[str]] = Field(...)
+
+    @model_validator(mode="after")
+    def validate_input(self) -> "EmbeddingRequest":
+        values = self.model_dump()
+        texts = values.get("input") or []
+        if isinstance(texts, str):
+            texts = [texts]
+        if not texts or any(not isinstance(text, str) or not text.strip() for text in texts):
+            raise ValueError("input must be a non-empty string or a list of non-empty strings")
+        return self
+
+
+class EmbeddingsResponse(BaseModel):
+    """OpenAI-compatible embeddings API response."""
+
+    model_config = ConfigDict(extra="allow")
+
+    object: str = "list"
+    model: str = ""
+    data: List[dict[str, Any]] = Field(default_factory=list)
     usage: Optional[Usage] = None
 
 

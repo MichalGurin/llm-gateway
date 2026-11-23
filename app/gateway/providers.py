@@ -43,6 +43,16 @@ class StreamChunk:
     error: Optional[str] = None
 
 
+@dataclass
+class EmbeddingsResult:
+    """Normalized embedding response."""
+
+    embeddings: list[list[float]]
+    model: str
+    provider: str
+    usage: Optional[Usage] = None
+
+
 class LLMProvider:
     """Base provider interface implemented by OpenAI, Anthropic and local adapters."""
 
@@ -506,3 +516,106 @@ class LocalProvider(OpenAICompatibleProvider):
             provider_name="local",
         )
         self.timeout = timeout
+
+
+class EmbeddingsProvider:
+    """OpenAI-compatible embeddings provider contract (/embeddings passthrough)."""
+
+    name: str = "embeddings"
+
+    async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
+        """Return whether the embeddings endpoint is reachable and accepts credentials."""
+        return False
+
+    async def create(
+        self,
+        *,
+        input: list[str],
+        model: Optional[str] = None,
+        timeout: Optional[httpx.Timeout] = None,
+    ) -> EmbeddingsResult:
+        """Embed a batch of texts and return normalized vectors."""
+        raise NotImplementedError(f"Provider {self.name} embeddings are not implemented yet")
+
+
+class OpenAIEmbeddingsProvider(EmbeddingsProvider):
+    """Provider adapter for OpenAI-compatible embedding endpoints (POST /embeddings)."""
+
+    name: str = "openai_compatible"
+
+    def __init__(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        api_key: str,
+        base_url: str,
+        default_model: str,
+        timeout: Optional[httpx.Timeout] = None,
+        provider_name: str = "openai",
+    ) -> None:
+        self.client = client
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.default_model = default_model
+        self.provider_name = provider_name
+        self.timeout = timeout
+
+    def _auth_headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+
+    async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
+        response = await self.client.get(
+            f"{self.base_url}/models",
+            headers=self._auth_headers(),
+            timeout=timeout,
+        )
+        return response.is_success
+
+    async def create(
+        self,
+        *,
+        input: list[str],
+        model: Optional[str] = None,
+        timeout: Optional[httpx.Timeout] = None,
+    ) -> EmbeddingsResult:
+        embeddings_model = model or self.default_model
+        response = await self.client.post(
+            f"{self.base_url}/embeddings",
+            json={"model": embeddings_model, "input": input},
+            headers=self._auth_headers(),
+            timeout=timeout or self.timeout,
+        )
+        if response.status_code >= 400:
+            raise ProviderError(
+                self.provider_name,
+                response.status_code,
+                f"embeddings upstream returned {response.status_code}: {response.text[:200]}",
+                retryable=response.status_code in RETRYABLE_STATUS_CODES or response.status_code >= 500,
+            )
+        data = _json_object(response, self.provider_name)
+        embeddings_data = data.get("data")
+        if not isinstance(embeddings_data, list) or not embeddings_data:
+            raise ProviderError(self.provider_name, response.status_code, "embeddings upstream returned no data")
+        embeddings: list[list[float]] = []
+        for item in embeddings_data:
+            if not isinstance(item, dict) or not isinstance(item.get("embedding"), list):
+                raise ProviderError(self.provider_name, response.status_code, "embeddings upstream returned invalid embeddings")
+            embeddings.append([float(value) for value in item["embedding"]])
+        usage_data = data.get("usage") or {}
+        if not isinstance(usage_data, dict):
+            raise ProviderError(self.provider_name, response.status_code, "embeddings upstream returned invalid usage data")
+        try:
+            prompt_tokens = int(usage_data.get("prompt_tokens") or 0)
+            total_tokens = int(usage_data.get("total_tokens") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ProviderError(self.provider_name, response.status_code, "embeddings upstream returned invalid usage data") from exc
+        return EmbeddingsResult(
+            embeddings=embeddings,
+            model=embeddings_model,
+            provider=self.provider_name,
+            usage=Usage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=0,
+                total_tokens=total_tokens,
+            ),
+        )
