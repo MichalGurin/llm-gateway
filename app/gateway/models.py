@@ -82,6 +82,10 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: Optional[int] = Field(default=None, ge=1)
     user: Optional[str] = None
     tenant: Optional[str] = None
+    # OpenAI-style output constraint (e.g. {"type": "json_object"}). Captured so
+    # the gateway can validate/repair structured output; forwarded upstream via
+    # the request body's extra fields by callers that need it.
+    response_format: Optional[dict[str, Any]] = None
 
     @model_validator(mode="after")
     def require_messages(self) -> "ChatCompletionRequest":

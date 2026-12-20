@@ -1,6 +1,6 @@
 """Prometheus metrics exported by the gateway."""
 
-from prometheus_client import Counter, Histogram
+from prometheus_client import Counter, Gauge, Histogram
 
 
 REQUESTS_TOTAL = Counter(
@@ -46,4 +46,41 @@ EMBEDDINGS_TOKENS_CONSUMED = Counter(
     "llm_gateway_embeddings_tokens_consumed_total",
     "Tokens consumed by embedding gateway requests",
     ["provider"],
+)
+
+# Self-healing: circuit breakers, jittered retries, latency-aware routing,
+# output validation, and Redis backend health.
+PROVIDER_CIRCUIT_STATE = Gauge(
+    "llm_gateway_provider_circuit_state",
+    "Per-provider circuit breaker state (0=closed, 1=open, 2=half-open)",
+    ["provider"],
+)
+CIRCUIT_BREAKER_SKIPS = Counter(
+    "llm_gateway_circuit_breaker_skips_total",
+    "Provider requests bypassed because their circuit breaker was open",
+    ["provider"],
+)
+PROVIDER_RETRIES = Counter(
+    "llm_gateway_provider_retries_total",
+    "Same-provider retries before falling over (outcome: recovered or exhausted)",
+    ["provider", "outcome"],
+)
+PROVIDER_LATENCY_EWMA = Gauge(
+    "llm_gateway_provider_latency_ewma_seconds",
+    "Smoothed per-provider latency in seconds used by latency-aware routing",
+    ["provider"],
+)
+PROVIDER_DEMOTIONS = Counter(
+    "llm_gateway_provider_demotions_total",
+    "Latency-aware routing demotions that shift traffic away from a provider",
+    ["provider"],
+)
+OUTPUT_VALIDATION_RETRIES = Counter(
+    "llm_gateway_output_validation_retries_total",
+    "JSON/structured output validation retries (outcome: recovered, failed, or skipped_budget)",
+    ["outcome"],
+)
+REDIS_BACKEND_UP = Gauge(
+    "llm_gateway_redis_backend_up",
+    "1 when Redis backs rate limiting and budgets, 0 when running on the in-memory fallback",
 )

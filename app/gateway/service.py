@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import hmac
+import logging
 import time
 import uuid
 from typing import AsyncIterator, Optional, Union
@@ -12,7 +13,13 @@ from redis.asyncio import Redis
 
 from app.config import Settings
 from app.gateway import metrics
-from app.gateway.budget import DailyBudget, InMemoryTokenBucket, TokenBucket, estimate_tokens
+from app.gateway.budget import (
+    DailyBudget,
+    InMemoryTokenBucket,
+    RedisAvailability,
+    TokenBucket,
+    estimate_tokens,
+)
 from app.gateway.errors import InvalidRequestError, RateLimitError, SafetyBlockedError
 from app.gateway.models import (
     ChatCompletionRequest,
@@ -34,8 +41,17 @@ from app.gateway.providers import (
     StreamChunk,
     create_http_client,
 )
+from app.gateway.resilience import CircuitBreaker, LatencyRouter, ResilientProvider
 from app.gateway.routing import FallbackChain
 from app.gateway.safety import SafetyService
+from app.gateway.validation import (
+    build_repair_messages,
+    json_output_error,
+    requires_valid_json,
+    response_format_schema,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class GatewayService:
@@ -49,8 +65,18 @@ class GatewayService:
     ) -> None:
         self.settings = settings
         self.http_client = create_http_client(settings)
+        # Keepalive + periodic health-check pings let redis-py notice dead
+        # connections quickly; RedisAvailability then probes recovery with
+        # exponential backoff so rate limiting returns to Redis automatically.
         self.redis_client = (
-            Redis.from_url(settings.REDIS_URL, socket_connect_timeout=0.2, socket_timeout=1.0)
+            Redis.from_url(
+                settings.REDIS_URL,
+                socket_connect_timeout=0.2,
+                socket_timeout=1.0,
+                socket_keepalive=True,
+                health_check_interval=30,
+                retry_on_timeout=True,
+            )
             if settings.RATE_LIMIT_ENABLED
             else None
         )
@@ -60,22 +86,63 @@ class GatewayService:
             block_injections=settings.SAFETY_BLOCK_INJECTIONS,
             placeholder=settings.SAFETY_PLACEHOLDER,
         )
+        self.redis_availability = RedisAvailability(
+            base_interval=settings.REDIS_RECOVERY_BASE_SECONDS,
+            max_interval=settings.REDIS_RECOVERY_MAX_SECONDS,
+        )
         self.bucket = bucket or TokenBucket(
             redis_client=self.redis_client,
             fallback=InMemoryTokenBucket(),
+            availability=self.redis_availability,
         )
         self.daily_budget = DailyBudget(
             settings.DAILY_TOKEN_BUDGET,
             redis_client=self.redis_client,
+            availability=self.redis_availability,
+        )
+        self.latency_router = (
+            LatencyRouter(
+                threshold_seconds=settings.LATENCY_THRESHOLD_SECONDS,
+                recovery_factor=settings.LATENCY_RECOVERY_FACTOR,
+                alpha=settings.LATENCY_EWMA_ALPHA,
+                reprobe_seconds=settings.LATENCY_REPROBE_SECONDS,
+            )
+            if settings.LATENCY_AWARE_ROUTING_ENABLED
+            else None
         )
         self.fallback_chain = fallback_chain or self._build_default_chain()
         self.embeddings_provider = self._build_embeddings_provider()
+
+    def _wrap_resilient(self, inner) -> object:
+        """Wrap a provider adapter in circuit-breaker + jittered-retry resilience."""
+        breaker = None
+        if self.settings.CIRCUIT_BREAKER_ENABLED:
+            breaker = CircuitBreaker(
+                provider=getattr(inner, "provider_name", None) or inner.name,
+                failure_threshold=self.settings.CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                cooldown_seconds=self.settings.CIRCUIT_BREAKER_COOLDOWN_SECONDS,
+            )
+        return ResilientProvider(
+            inner,
+            breaker=breaker,
+            retry_enabled=self.settings.RETRY_ENABLED,
+            retry_attempts=self.settings.RETRY_MAX_ATTEMPTS,
+            base_delay=self.settings.RETRY_BASE_DELAY_SECONDS,
+            max_delay=self.settings.RETRY_MAX_DELAY_SECONDS,
+        )
+
+    def _resilience_enabled(self) -> bool:
+        return (
+            self.settings.CIRCUIT_BREAKER_ENABLED
+            or self.settings.RETRY_ENABLED
+            or self.settings.LATENCY_AWARE_ROUTING_ENABLED
+        )
 
     def _build_embeddings_provider(self) -> EmbeddingsProvider:
         """Build the OpenAI-compatible embeddings provider (OpenAI or local)."""
         timeout = httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0)
         if self.settings.OPENAI_API_KEY:
-            return OpenAIEmbeddingsProvider(
+            inner: EmbeddingsProvider = OpenAIEmbeddingsProvider(
                 client=self.http_client,
                 api_key=self.settings.OPENAI_API_KEY,
                 base_url=self.settings.OPENAI_BASE_URL,
@@ -83,14 +150,18 @@ class GatewayService:
                 timeout=timeout,
                 provider_name="openai",
             )
-        return OpenAIEmbeddingsProvider(
-            client=self.http_client,
-            api_key="",
-            base_url=self.settings.LOCAL_BASE_URL,
-            default_model=self.settings.LOCAL_MODEL,
-            timeout=timeout,
-            provider_name="local",
-        )
+        else:
+            inner = OpenAIEmbeddingsProvider(
+                client=self.http_client,
+                api_key="",
+                base_url=self.settings.LOCAL_BASE_URL,
+                default_model=self.settings.LOCAL_MODEL,
+                timeout=timeout,
+                provider_name="local",
+            )
+        if not self._resilience_enabled():
+            return inner
+        return self._wrap_resilient(inner)
 
     def _build_default_chain(self) -> FallbackChain:
         client = self.http_client
@@ -125,6 +196,12 @@ class GatewayService:
                 timeout=timeout,
             )
         )
+        if self._resilience_enabled():
+            # Wrapping also fixes provider identity: ResilientProvider.name is
+            # the real upstream ("openai"/"anthropic"/"local"), not the shared
+            # OpenAICompatibleProvider class name, so each adapter gets its own
+            # circuit breaker, breaker state metric, and chain slot.
+            providers = [self._wrap_resilient(provider) for provider in providers]
         provider_models = {
             provider.name: provider.default_model
             for provider in providers
@@ -134,6 +211,7 @@ class GatewayService:
             providers,
             default_provider=self.settings.DEFAULT_PROVIDER,
             provider_models=provider_models,
+            latency_router=self.latency_router,
         )
 
     def resolve_model(self, requested_model: str | None = None) -> str:
@@ -234,6 +312,7 @@ class GatewayService:
         model: str,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        response_format: dict | None = None,
     ) -> LLMResponse:
         return await self.fallback_chain.execute(
             messages=messages,
@@ -241,6 +320,7 @@ class GatewayService:
             max_tokens=max_tokens,
             temperature=temperature,
             timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+            response_format=response_format,
         )
 
     async def stream_chat_completion(
@@ -264,6 +344,7 @@ class GatewayService:
             max_tokens=payload.max_tokens,
             temperature=payload.temperature,
             timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+            response_format=getattr(payload, "response_format", None),
         ):
             yield chunk
 
@@ -274,12 +355,25 @@ class GatewayService:
         rate_limit_key: str | None = None,
     ) -> ChatCompletionResponse:
         safe_messages, estimated = await self.prepare_chat_completion(payload, rate_limit_key=rate_limit_key)
+        model = self.resolve_model(payload.model)
         llm_response = await self.execute_completion(
             messages=safe_messages,
-            model=self.resolve_model(payload.model),
+            model=model,
             max_tokens=payload.max_tokens,
             temperature=payload.temperature,
+            response_format=getattr(payload, "response_format", None),
         )
+        if self.settings.OUTPUT_VALIDATION_ENABLED and requires_valid_json(
+            getattr(payload, "response_format", None)
+        ):
+            llm_response = await self._repair_invalid_json_output(
+                payload,
+                safe_messages=safe_messages,
+                model=model,
+                llm_response=llm_response,
+                estimated=estimated,
+                rate_limit_key=rate_limit_key,
+            )
         return ChatCompletionResponse(
             id=f"chatcmpl-{uuid.uuid4().hex}",
             created=int(time.time()),
@@ -294,6 +388,67 @@ class GatewayService:
             ],
             usage=llm_response.usage or Usage(prompt_tokens=estimated, completion_tokens=0, total_tokens=estimated),
         )
+
+    async def _repair_invalid_json_output(
+        self,
+        payload: ChatCompletionRequest,
+        *,
+        safe_messages: list[ChatMessage],
+        model: str,
+        llm_response: LLMResponse,
+        estimated: int,
+        rate_limit_key: str | None,
+    ) -> LLMResponse:
+        """Self-heal malformed structured output with a single repair round-trip.
+
+        When the client asked for JSON and the model returned unparseable text,
+        append the parsing error to the prompt (showing the flawed reply as the
+        assistant turn) and re-run the request once. The repaired response is
+        returned only if it parses; otherwise the original is returned unchanged.
+        Budget gates mirror the original request so a repair can never spend
+        tokens the tenant does not have.
+        """
+        response_format = getattr(payload, "response_format", None)
+        schema = response_format_schema(response_format)
+        parse_error = json_output_error(llm_response.content, schema)
+        if parse_error is None:
+            return llm_response
+        completion_tokens = payload.max_tokens or self.settings.DEFAULT_MAX_COMPLETION_TOKENS
+        if self.settings.RATE_LIMIT_ENABLED:
+            key = rate_limit_key or self._default_rate_limit_key(payload)
+            reserved = estimate_tokens([m.content or "" for m in safe_messages]) + completion_tokens
+            granted = await self.bucket.try_acquire(
+                key=key,
+                needed=reserved,
+                capacity=self.settings.TOKEN_BUCKET_CAPACITY,
+                refill_per_sec=self.settings.TOKEN_REFILL_PER_SEC,
+            )
+            if not granted or not await self.daily_budget.try_consume(key, reserved):
+                metrics.OUTPUT_VALIDATION_RETRIES.labels(outcome="skipped_budget").inc()
+                logger.warning("output validation repair skipped: token budget exhausted")
+                return llm_response
+        repair_messages = build_repair_messages(
+            safe_messages, llm_response.content or "", parse_error, response_format
+        )
+        try:
+            repaired = await self.execute_completion(
+                messages=repair_messages,
+                model=model,
+                max_tokens=payload.max_tokens,
+                temperature=payload.temperature,
+                # Re-apply the client's output constraint on the repair round-trip
+                # so the upstream enforces JSON natively (guided decoding for
+                # OpenAI-compatible providers, system instruction for Anthropic).
+                response_format=response_format,
+            )
+        except ProviderError:
+            metrics.OUTPUT_VALIDATION_RETRIES.labels(outcome="failed").inc()
+            return llm_response
+        if json_output_error(repaired.content, schema) is None:
+            metrics.OUTPUT_VALIDATION_RETRIES.labels(outcome="recovered").inc()
+            return repaired
+        metrics.OUTPUT_VALIDATION_RETRIES.labels(outcome="failed").inc()
+        return llm_response
 
     async def create_embeddings(
         self,

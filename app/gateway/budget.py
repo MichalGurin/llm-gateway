@@ -1,12 +1,20 @@
-"""Token estimation and token-bucket rate limiting (Redis-backed, in-memory fallback)."""
+"""Token estimation and token-bucket rate limiting.
+
+Redis-backed with an in-memory fallback that reconnects automatically: Redis
+outages drop the gateway onto local accounting, and recovery is detected with
+exponential-backoff probing so traffic transitions back to Redis without a
+restart or human intervention.
+"""
 
 import datetime as dt
 import logging
 import math
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from redis.exceptions import RedisError
+
+from app.gateway import metrics
 
 REDIS_LUA = """
 local tokens = tonumber(redis.call('GET', KEYS[1]) or ARGV[4])
@@ -93,8 +101,63 @@ class RedisTokenBucket:
         return bool(result)
 
 
+class RedisAvailability:
+    """Shared Redis health tracker with exponential-backoff re-probing.
+
+    While Redis is down, rate limiting and daily budgets run on the in-memory
+    fallback. Instead of hammering a dead instance (or retrying on a fixed flat
+    window forever), probe attempts back off exponentially — the wait doubles
+    from ``base_interval`` up to ``max_interval`` per consecutive failure — and
+    reset on the first success, so the gateway transitions back to Redis-backed
+    accounting smoothly and automatically as soon as Redis recovers.
+    """
+
+    def __init__(
+        self,
+        *,
+        base_interval: float = 5.0,
+        max_interval: float = 60.0,
+        clock: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self._base_interval = base_interval
+        self._max_interval = max_interval
+        self._clock = clock
+        self._unavailable = False
+        self._consecutive_failures = 0
+        self._next_attempt_at = 0.0
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
+
+    @property
+    def unavailable(self) -> bool:
+        """Whether Redis is currently considered down (in-memory fallback active)."""
+        return self._unavailable
+
+    def allow_attempt(self) -> bool:
+        """Whether a Redis attempt is permitted right now (False during backoff)."""
+        return self._now() >= self._next_attempt_at
+
+    def record_success(self) -> None:
+        if self._unavailable:
+            logger.info("Redis recovered; resuming Redis-backed rate limiting and budget tracking")
+        self._unavailable = False
+        self._consecutive_failures = 0
+        self._next_attempt_at = 0.0
+        metrics.REDIS_BACKEND_UP.set(1)
+
+    def record_failure(self) -> None:
+        self._consecutive_failures += 1
+        if not self._unavailable:
+            logger.warning("Redis unavailable; falling back to in-memory rate limiting and budget tracking")
+        self._unavailable = True
+        backoff = min(self._max_interval, self._base_interval * (2 ** (self._consecutive_failures - 1)))
+        self._next_attempt_at = self._now() + backoff
+        metrics.REDIS_BACKEND_UP.set(0)
+
+
 class TokenBucket:
-    """Token-bucket rate limiter with pluggable backing store."""
+    """Token-bucket rate limiter with pluggable backing store and automatic Redis reconnection."""
 
     def __init__(
         self,
@@ -102,12 +165,13 @@ class TokenBucket:
         redis_client=None,
         prefix: str = "llm:gw:bucket",
         fallback: Optional[InMemoryTokenBucket] = None,
+        availability: Optional[RedisAvailability] = None,
     ) -> None:
         self._redis_client = redis_client
         self._prefix = prefix
         self._fallback = fallback or InMemoryTokenBucket()
-        self._redis_unavailable = False
-        self._redis_retry_after = 0.0
+        self._availability = availability or RedisAvailability()
+        self._redis_bucket = RedisTokenBucket(redis_client, prefix) if redis_client is not None else None
 
     async def try_acquire(
         self,
@@ -117,19 +181,14 @@ class TokenBucket:
         refill_per_sec: float,
         now: Optional[float] = None,
     ) -> bool:
-        if self._redis_client is None or time.monotonic() < self._redis_retry_after:
+        if self._redis_bucket is None or not self._availability.allow_attempt():
             return await self._fallback.try_acquire(key, needed, capacity, refill_per_sec, now)
         try:
-            result = await RedisTokenBucket(self._redis_client, self._prefix).try_acquire(
-                key, needed, capacity, refill_per_sec, now
-            )
+            result = await self._redis_bucket.try_acquire(key, needed, capacity, refill_per_sec, now)
         except RedisError:
-            if not self._redis_unavailable:
-                logger.warning("Redis token bucket unavailable; falling back to in-memory rate limiting")
-            self._redis_unavailable = True
-            self._redis_retry_after = time.monotonic() + 5.0
+            self._availability.record_failure()
             return await self._fallback.try_acquire(key, needed, capacity, refill_per_sec, now)
-        self._redis_unavailable = False
+        self._availability.record_success()
         return result
 
 
@@ -150,12 +209,17 @@ end
 return 1
 """
 
-    def __init__(self, limit: int = 100_000, *, redis_client=None) -> None:
+    def __init__(
+        self,
+        limit: int = 100_000,
+        *,
+        redis_client=None,
+        availability: Optional[RedisAvailability] = None,
+    ) -> None:
         self._limit = limit
         self._redis_client = redis_client
         self._daily: dict[str, tuple[str, int]] = {}
-        self._redis_unavailable = False
-        self._redis_retry_after = 0.0
+        self._availability = availability or RedisAvailability()
 
     def _bucket_key(self, key: str) -> str:
         day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
@@ -163,7 +227,7 @@ return 1
 
     async def try_consume(self, key: str, tokens: int) -> bool:
         usage_key = self._bucket_key(key)
-        if self._redis_client is not None and time.monotonic() >= self._redis_retry_after:
+        if self._redis_client is not None and self._availability.allow_attempt():
             now = dt.datetime.now(dt.timezone.utc)
             expires_at = int((now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
             try:
@@ -175,13 +239,11 @@ return 1
                     self._limit,
                     expires_at,
                 )
-                self._redis_unavailable = False
-                return bool(result)
             except RedisError:
-                if not self._redis_unavailable:
-                    logger.warning("Redis daily budget unavailable; falling back to in-memory budget tracking")
-                self._redis_unavailable = True
-                self._redis_retry_after = time.monotonic() + 5.0
+                self._availability.record_failure()
+            else:
+                self._availability.record_success()
+                return bool(result)
         day = usage_key.rsplit(":", 1)[-1]
         current_day, used = self._daily.get(key, (day, 0))
         if current_day != day:

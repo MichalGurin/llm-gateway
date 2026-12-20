@@ -8,6 +8,7 @@ import httpx
 
 from app.config import Settings
 from app.gateway.models import ChatMessage, Usage
+from app.gateway.validation import json_format_instruction
 
 
 RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
@@ -70,6 +71,7 @@ class LLMProvider:
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> LLMResponse:
         raise NotImplementedError(f"Provider {self.name} is not implemented yet")
 
@@ -81,6 +83,7 @@ class LLMProvider:
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> AsyncIterator[StreamChunk]:
         raise NotImplementedError(f"Provider {self.name} streaming is not implemented yet")
 
@@ -127,12 +130,23 @@ class OpenAICompatibleProvider(LLMProvider):
         self.default_model = default_model
         self.provider_name = provider_name
 
-    def _payload(self, messages: list[ChatMessage], model: str, max_tokens: Optional[int], temperature: Optional[float]) -> dict:
+    def _payload(
+        self,
+        messages: list[ChatMessage],
+        model: str,
+        max_tokens: Optional[int],
+        temperature: Optional[float],
+        response_format: Optional[dict] = None,
+    ) -> dict:
         payload: dict = {"model": model, "messages": [{"role": m.role, "content": m.content} for m in messages]}
         if temperature is not None:
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if response_format is not None:
+            # OpenAI and OpenAI-compatible servers (e.g. vLLM guided decoding)
+            # accept response_format natively; enforce JSON/Schema upstream too.
+            payload["response_format"] = response_format
         return payload
 
     async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
@@ -151,9 +165,10 @@ class OpenAICompatibleProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> LLMResponse:
         model = model or self.default_model
-        payload = self._payload(messages, model, max_tokens, temperature)
+        payload = self._payload(messages, model, max_tokens, temperature, response_format)
         response = await self.client.post(
             f"{self.base_url}/chat/completions",
             json=payload,
@@ -201,10 +216,11 @@ class OpenAICompatibleProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> AsyncIterator[StreamChunk]:
         async def _generate() -> AsyncIterator[StreamChunk]:
             stream_model = model or self.default_model
-            payload = self._payload(messages, stream_model, max_tokens, temperature)
+            payload = self._payload(messages, stream_model, max_tokens, temperature, response_format)
             payload["stream"] = True
             payload["stream_options"] = {"include_usage": True}
             async with self.client.stream(
@@ -347,6 +363,7 @@ class AnthropicProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> LLMResponse:
         model = model or self.default_model
         payload: dict = {
@@ -354,9 +371,14 @@ class AnthropicProvider(LLMProvider):
             "max_tokens": max_tokens or 1024,
             "messages": [{"role": m.role, "content": m.content} for m in messages if m.role != "system"],
         }
-        system_messages = [m for m in messages if m.role == "system"]
-        if system_messages:
-            payload["system"] = "\n".join(m.content or "" for m in system_messages)
+        system_text = "\n".join(m.content or "" for m in messages if m.role == "system")
+        # The Anthropic Messages API has no response_format parameter; convey the
+        # JSON/Schema constraint through the system prompt instead.
+        instruction = json_format_instruction(response_format)
+        if instruction:
+            system_text = f"{system_text}\n\n{instruction}" if system_text else instruction
+        if system_text:
+            payload["system"] = system_text
         if temperature is not None:
             payload["temperature"] = temperature
         response = await self.client.post(
@@ -416,6 +438,7 @@ class AnthropicProvider(LLMProvider):
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         timeout: Optional[httpx.Timeout] = None,
+        response_format: Optional[dict] = None,
     ) -> AsyncIterator[StreamChunk]:
         async def _generate() -> AsyncIterator[StreamChunk]:
             stream_model = model or self.default_model
@@ -424,9 +447,12 @@ class AnthropicProvider(LLMProvider):
                 "max_tokens": max_tokens or 1024,
                 "messages": [{"role": m.role, "content": m.content} for m in messages if m.role != "system"],
             }
-            system_messages = [m for m in messages if m.role == "system"]
-            if system_messages:
-                payload["system"] = "\n".join(m.content or "" for m in system_messages)
+            system_text = "\n".join(m.content or "" for m in messages if m.role == "system")
+            instruction = json_format_instruction(response_format)
+            if instruction:
+                system_text = f"{system_text}\n\n{instruction}" if system_text else instruction
+            if system_text:
+                payload["system"] = system_text
             if temperature is not None:
                 payload["temperature"] = temperature
             payload["stream"] = True

@@ -234,3 +234,75 @@ async def test_openai_compatible_provider_sends_configured_bearer_key() -> None:
         await client.aclose()
 
     assert observed_headers == ["Bearer upstream-test-key"]
+
+
+@pytest.mark.asyncio
+async def test_openai_compatible_provider_forwards_response_format_natively() -> None:
+    """OpenAI-compatible upstreams receive response_format verbatim in the payload."""
+    request_payloads = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        request_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = OpenAIProvider(client=client, api_key="", base_url="https://test/v1", default_model="test")
+    response_format = {"type": "json_schema", "schema": {"type": "object", "required": ["name"]}}
+    try:
+        await provider.complete(
+            messages=[ChatMessage(role="user", content="hi")],
+            response_format=response_format,
+        )
+    finally:
+        await client.aclose()
+
+    assert request_payloads[0]["response_format"] == response_format
+
+
+@pytest.mark.asyncio
+async def test_anthropic_provider_translates_response_format_to_system_instruction() -> None:
+    """Anthropic's API has no response_format: the JSON/Schema constraint is
+    conveyed through the system prompt, appended to any existing system text."""
+    request_payloads = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        request_payloads.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 2, "output_tokens": 1},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    provider = AnthropicProvider(
+        client=client,
+        api_key="test",
+        base_url="https://test",
+        anthropic_version="2023-06-01",
+        default_model="test",
+    )
+    schema = {"type": "object", "required": ["name"]}
+    try:
+        await provider.complete(
+            messages=[
+                ChatMessage(role="system", content="You are terse."),
+                ChatMessage(role="user", content="hi"),
+            ],
+            response_format={"type": "json_schema", "schema": schema},
+        )
+    finally:
+        await client.aclose()
+
+    payload = request_payloads[0]
+    assert "response_format" not in payload
+    assert payload["system"].startswith("You are terse.")
+    assert "JSON Schema" in payload["system"]
+    assert json.dumps(schema) in payload["system"]

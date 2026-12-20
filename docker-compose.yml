@@ -1,6 +1,9 @@
 services:
   gateway:
     build: .
+    # Self-healing: restart on crash/OOM. The image HEALTHCHECK (Dockerfile)
+    # detects a hung Uvicorn event loop, and this policy restarts the container.
+    restart: unless-stopped
     ports:
       - "8000:8000"
       - "50051:50051"
@@ -27,7 +30,17 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
+    # Self-healing: keep Redis alive across crashes; the gateway's in-memory
+    # fallback covers brief outages and transitions back automatically.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
