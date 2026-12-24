@@ -41,8 +41,7 @@ its `.env` file.
 
 Redis is used for shared rate limits and daily budgets when available; the gateway
 falls back to in-memory limits if Redis is unavailable. `docker compose up` starts
-the gateway and Redis. The local PostgreSQL service is for the configured
-PostgreSQL MCP server and uses development-only credentials.
+the gateway and Redis.
 Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in your environment to use a hosted
 provider; configure `LOCAL_BASE_URL` and `LOCAL_MODEL` for an OpenAI-compatible
 self-hosted server. Local is the default provider. Set `DEFAULT_PROVIDER`,

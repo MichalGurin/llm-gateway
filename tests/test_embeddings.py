@@ -81,14 +81,14 @@ def test_embeddings_rate_limit_exceeded(client) -> None:
     assert response.json()["error"]["code"] == "rate_limit_exceeded"
 
 
-def test_embeddings_provider_error_propagates(client) -> None:
+def test_embeddings_provider_error_maps_to_typed_gateway_error(client) -> None:
     from app.gateway.providers import ProviderError
     from tests.fakes import FakeEmbeddingsProvider
 
     fake = FakeEmbeddingsProvider(error=ProviderError("fake-embeddings", 503, "embeddings upstream unavailable", retryable=True))
     client.app.state.gateway.embeddings_provider = fake
 
-    import pytest
-
-    with pytest.raises(ProviderError, match="embeddings upstream unavailable"):
-        client.post("/v1/embeddings", json={"input": "hello"})
+    response = client.post("/v1/embeddings", json={"input": "hello"})
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+    assert "embeddings upstream unavailable" in response.json()["error"]["message"]

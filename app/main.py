@@ -1,15 +1,17 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app.api import gateway as gateway_api
 from app.api import health as health_api
+from app.api.auth import require_api_key
 from app.config import settings
 from app.gateway import metrics  # noqa: F401  # register prometheus collectors
 from app.gateway.errors import GatewayError
+from app.gateway.providers import ProviderError
 from app.gateway.service import GatewayService
 from app.logging_config import configure_logging
 from app.middleware.logging import LoggingMiddleware, logger
@@ -57,8 +59,11 @@ async def health() -> dict[str, str]:
     return {"status": "ok", "service": settings.APP_NAME}
 
 
+# Gated behind the same bearer auth as the /v1 routes; /health and the
+# readiness/liveness probes in app.api.health stay unauthenticated for
+# orchestrator probes.
 @app.get("/metrics")
-async def metrics() -> Response:
+async def metrics(principal_id: str = Depends(require_api_key)) -> Response:
     """Prometheus metrics scrape endpoint."""
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
@@ -68,6 +73,33 @@ async def gateway_error_handler(request: Request, exc: GatewayError) -> JSONResp
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"code": exc.error_code, "message": str(exc)}},
+    )
+
+
+@app.exception_handler(ProviderError)
+async def provider_error_handler(request: Request, exc: ProviderError) -> JSONResponse:
+    """Map upstream provider failures to typed gateway errors (503/502)."""
+    logger.warning(
+        "provider_error",
+        extra={
+            "service_name": settings.APP_NAME,
+            "environment": settings.ENVIRONMENT,
+            "method": request.method if request else None,
+            "path": request.url.path if request else None,
+            "provider": exc.provider,
+            "status_code": exc.status_code,
+            "retryable": exc.retryable,
+            "error": str(exc),
+        },
+    )
+    if exc.retryable:
+        return JSONResponse(
+            status_code=503,
+            content={"error": {"code": "upstream_unavailable", "message": str(exc)}},
+        )
+    return JSONResponse(
+        status_code=502,
+        content={"error": {"code": "bad_gateway", "message": str(exc)}},
     )
 
 

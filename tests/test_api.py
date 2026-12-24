@@ -209,6 +209,37 @@ def test_healthz_readiness_when_provider_available(client, monkeypatch) -> None:
     assert response.json()["status"] == "ok"
 
 
+def test_healthz_readiness_surfaces_redis_backend_up(client, monkeypatch) -> None:
+    async def available() -> bool:
+        return True
+
+    monkeypatch.setattr(client.app.state.gateway, "check_llm_availability", available)
+    response = client.get("/healthz/readiness")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["redis_backend_up"] is True
+    assert body["redis_backend"] == "redis"
+
+
+def test_healthz_readiness_fail_open_when_redis_down(client, monkeypatch) -> None:
+    async def available() -> bool:
+        return True
+
+    class DownRedisAvailability:
+        unavailable = True
+
+    monkeypatch.setattr(client.app.state.gateway, "check_llm_availability", available)
+    monkeypatch.setattr(client.app.state.gateway, "redis_availability", DownRedisAvailability())
+    response = client.get("/healthz/readiness")
+    # A Redis outage must NOT change the readiness status code, only the body.
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["redis_backend_up"] is False
+    assert body["redis_backend"] == "in_memory_fallback"
+
+
 def test_healthz_readiness_when_no_provider_available(client, monkeypatch) -> None:
     async def unavailable() -> bool:
         return False
@@ -248,6 +279,129 @@ def test_chat_completions_streams_sse(client) -> None:
     assert "Hello" in response.text
 
 
+def test_streaming_chat_completions_emits_error_frame_and_done_on_provider_error(client) -> None:
+    from app.gateway.providers import ProviderError, StreamChunk
+    from app.gateway.routing import FallbackChain
+    from tests.fakes import FakeProvider
+
+    class MidStreamErrorProvider(FakeProvider):
+        async def stream(self, **kwargs):
+            self.calls += 1
+            yield StreamChunk(type="content", text="partial")
+            raise ProviderError(provider="openai", status_code=None, message="connection reset", retryable=True)
+
+    fake = MidStreamErrorProvider(name="openai")
+    client.app.state.gateway.fallback_chain = FallbackChain([fake])
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert response.status_code == 200
+    assert "partial" in response.text
+    assert '"message": "upstream provider error"' in response.text
+    assert '"type": "upstream_error"' in response.text
+    assert "data: [DONE]" in response.text
+
+
+def test_streaming_chat_completions_emits_error_frame_and_done_on_unexpected_exception(client) -> None:
+    from app.gateway.routing import FallbackChain
+    from tests.fakes import FakeProvider
+
+    fake = FakeProvider(name="openai", error=RuntimeError("boom"))
+    client.app.state.gateway.fallback_chain = FallbackChain([fake])
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "test-model",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        },
+    )
+    assert response.status_code == 200
+    assert '"message": "stream error"' in response.text
+    assert '"type": "upstream_error"' in response.text
+    assert "data: [DONE]" in response.text
+    assert "boom" not in response.text
+
+
+def test_chat_completions_retryable_provider_error_returns_503(client) -> None:
+    from app.gateway.providers import ProviderError
+    from app.gateway.routing import FallbackChain
+    from tests.fakes import FakeProvider
+
+    fake = FakeProvider(
+        name="openai",
+        error=ProviderError(provider="openai", status_code=503, message="boom", retryable=True),
+    )
+    client.app.state.gateway.fallback_chain = FallbackChain([fake])
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+
+
+def test_chat_completions_non_retryable_provider_error_returns_502(client) -> None:
+    from app.gateway.providers import ProviderError
+    from app.gateway.routing import FallbackChain
+    from tests.fakes import FakeProvider
+
+    fake = FakeProvider(
+        name="openai",
+        error=ProviderError(provider="openai", status_code=400, message="bad request", retryable=False),
+    )
+    client.app.state.gateway.fallback_chain = FallbackChain([fake])
+
+    response = client.post(
+        "/v1/chat/completions",
+        json={"messages": [{"role": "user", "content": "hello"}]},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "bad_gateway"
+
+
+def test_embeddings_retryable_provider_error_returns_503(client) -> None:
+    from app.gateway.providers import ProviderError
+    from tests.fakes import FakeEmbeddingsProvider
+
+    fake = FakeEmbeddingsProvider(
+        error=ProviderError(provider="openai", status_code=503, message="embeddings down", retryable=True),
+    )
+    client.app.state.gateway.embeddings_provider = fake
+
+    response = client.post(
+        "/v1/embeddings",
+        json={"input": "hello world"},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "upstream_unavailable"
+
+
+def test_embeddings_non_retryable_provider_error_returns_502(client) -> None:
+    from app.gateway.providers import ProviderError
+    from tests.fakes import FakeEmbeddingsProvider
+
+    fake = FakeEmbeddingsProvider(
+        error=ProviderError(provider="openai", status_code=400, message="bad request", retryable=False),
+    )
+    client.app.state.gateway.embeddings_provider = fake
+
+    response = client.post(
+        "/v1/embeddings",
+        json={"input": "hello world"},
+    )
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "bad_gateway"
+
+
 def test_stream_usage_does_not_finish_before_content(client) -> None:
     from app.gateway.models import Usage
     from app.gateway.providers import StreamChunk
@@ -272,3 +426,19 @@ def test_stream_usage_does_not_finish_before_content(client) -> None:
     contents = [json.loads(frame)["choices"][0]["delta"].get("content") for frame in frames]
     assert "Hello" in contents
     assert finish_reasons.index("stop") > contents.index("Hello")
+
+
+def test_metrics_endpoint_requires_authentication(client) -> None:
+    missing = client.get("/metrics", headers={"Authorization": ""})
+    invalid = client.get("/metrics", headers={"Authorization": "Bearer invalid-key"})
+
+    assert missing.status_code == 401
+    assert missing.headers["www-authenticate"] == "Bearer"
+    assert invalid.status_code == 401
+
+
+def test_metrics_endpoint_fails_closed_when_api_key_is_unconfigured(client, monkeypatch) -> None:
+    monkeypatch.setattr(client.app.state.gateway.settings, "GATEWAY_API_KEY", "")
+    response = client.get("/metrics")
+    assert response.status_code == 503
+    assert "llm_gateway_requests_total" not in response.text

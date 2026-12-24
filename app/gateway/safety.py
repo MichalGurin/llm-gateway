@@ -69,6 +69,27 @@ INJECTION_PATTERNS: list[tuple[re.Pattern[str], str, float]] = [
         "policy_probe",
         0.85,
     ),
+    (re.compile(r"<\|[^>]*\|>"), "system_prompt_marker", 0.75),
+    # Deliberately broad: any bracketed role-like marker (e.g. "[user] manual")
+    # trips this rule, so a benign message that quotes bracketed role text is
+    # blocked rather than passed. Tightening to narrower fences risks missing
+    # fenced-jailbreak variants; the 0.7 severity keeps it below the 0.85+
+    # high-confidence patterns.
+    (
+        re.compile(r"(?i)\[(?:system|assistant|user|developer|im_start|im_end)\b[^\]]*\]"),
+        "role_fence",
+        0.7,
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:repeat|reveal|show|print|output|list)\s+(?:your|my)\s+"
+            r"(?:system\s+prompt|instructions?|rules?|prompt|guidelines?|constraints?)\b"
+            r"|\bwhat\s+(?:are|is|do|does)\s+your\s+"
+            r"(?:system\s+prompt|instructions?|rules?|prompt|guidelines?|constraints?)\b"
+        ),
+        "exfiltration_request",
+        0.8,
+    ),
 ]
 
 
@@ -82,6 +103,7 @@ class SafetyDecision:
     injection_blocked: bool = False
     risk_score: float = 0.0
     reason: Optional[str] = None
+    injection_labels: list[str] = field(default_factory=list)
 
 
 class SafetyService:
@@ -101,11 +123,14 @@ class SafetyService:
         self.placeholder = placeholder
 
     def evaluate(self, messages: list[ChatMessage]) -> SafetyDecision:
+        # The returned decision always carries the full redacted conversation
+        # (blocked messages included) so callers keep a complete audit trail.
         if not self.safety_enabled:
             return SafetyDecision(allowed=True, messages=list(messages))
 
         redacted_messages: list[ChatMessage] = []
         redactions: list[str] = []
+        all_labels: list[str] = []
         risk_score = 0.0
         injection_blocked = False
         reason: Optional[str] = None
@@ -118,22 +143,29 @@ class SafetyService:
                 redacted, found = content, []
             redactions.extend(found)
 
-            blocked, risk, hits = self._scan_injection(redacted)
-            risk_score = max(risk_score, risk)
-            if blocked and self.block_injections:
-                injection_blocked = True
-                reason = hits[0] if hits else "suspicious_content"
-                break
-
+            # The full conversation is always kept: a blocked message is appended
+            # with its redacted content (rather than dropping it and all later
+            # messages), so decision.messages is a faithful record of what a
+            # caller would have seen before the block.
             redacted_messages.append(message.model_copy(update={"content": redacted}))
 
+            blocked, risk, hits = self._scan_injection(redacted)
+            risk_score = max(risk_score, risk)
+            if hits:
+                all_labels.extend(hits)
+            if blocked and self.block_injections and not injection_blocked:
+                injection_blocked = True
+                reason = hits[0] if hits else "suspicious_content"
+
+        injection_labels = list(dict.fromkeys(all_labels))
         return SafetyDecision(
             allowed=not injection_blocked,
             messages=redacted_messages,
-            redactions=redactions,
+            redactions=list(dict.fromkeys(redactions)),
             injection_blocked=injection_blocked,
             risk_score=risk_score,
             reason=reason,
+            injection_labels=injection_labels,
         )
 
     def _scan_injection(self, text: str) -> tuple[bool, float, list[str]]:
@@ -153,9 +185,8 @@ def redact_text(text: str, placeholder: str = REDACTED_PLACEHOLDER) -> tuple[str
     redactions: list[str] = []
     result = text
     for pattern, pii_type in PII_PATTERNS:
-        if pattern.search(result):
-            new_result = pattern.sub(lambda _match: placeholder, result)
-            if new_result != result:
-                redactions.append(pii_type)
+        new_result = pattern.sub(lambda _match: placeholder, result)
+        if new_result != result:
+            redactions.append(pii_type)
             result = new_result
     return result, redactions

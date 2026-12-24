@@ -21,7 +21,7 @@ class FakeProvider(LLMProvider):
         *,
         name: str = "fake",
         response: LLMResponse | None = None,
-        error: ProviderError | None = None,
+        error: Exception | None = None,
         chunks: Optional[list[StreamChunk]] = None,
     ) -> None:
         self.name = name
@@ -31,6 +31,8 @@ class FakeProvider(LLMProvider):
         self.calls = 0
         self.last_messages: list[ChatMessage] = []
         self.last_model: str | None = None
+        self.last_max_tokens: int | None = None
+        self.last_temperature: float | None = None
         self.last_response_format: dict | None = None
 
     async def complete(
@@ -46,6 +48,8 @@ class FakeProvider(LLMProvider):
         self.calls += 1
         self.last_messages = messages
         self.last_model = model
+        self.last_max_tokens = max_tokens
+        self.last_temperature = temperature
         self.last_response_format = response_format
         if self.error is not None:
             raise self.error
@@ -64,6 +68,8 @@ class FakeProvider(LLMProvider):
         self.calls += 1
         self.last_messages = messages
         self.last_model = model
+        self.last_max_tokens = max_tokens
+        self.last_temperature = temperature
         self.last_response_format = response_format
         if self.error is not None:
             raise self.error

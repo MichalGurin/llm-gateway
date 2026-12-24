@@ -60,7 +60,19 @@ class InMemoryTokenBucket:
         refill_per_sec: float,
         now: Optional[float] = None,
     ) -> bool:
-        timestamp = now if now is not None else time.monotonic()
+        """Acquire ``needed`` tokens from this key's in-memory bucket.
+
+        Uses the wall clock (``time.time()``) as the default timestamp, matching
+        RedisTokenBucket and the Redis Lua script, so a caller-supplied ``now``
+        means the same thing on either backend — including across Redis failover.
+
+        Fresh-key contract: a key absent from this backend starts with a full
+        bucket (capacity tokens, no consumption yet); the Redis script agrees
+        (absent tokens default to capacity). During a Redis outage the in-memory
+        fallback cannot know Redis's depleted state, so buckets start full on
+        failover — this fail-open behavior is deliberate.
+        """
+        timestamp = now if now is not None else time.time()
         tokens, last = self._buckets.get(key, (capacity, timestamp))
         available = min(capacity, tokens + (timestamp - last) * refill_per_sec)
         if available + 1e-9 >= needed:
@@ -127,7 +139,10 @@ class RedisAvailability:
         self._next_attempt_at = 0.0
 
     def _now(self) -> float:
-        return self._clock() if self._clock is not None else time.monotonic()
+        """Wall clock by default, so availability timestamps stay comparable
+        with the ``time.time()``-based clocks used by both token-bucket
+        backends. An injected ``clock`` overrides this (tests)."""
+        return self._clock() if self._clock is not None else time.time()
 
     @property
     def unavailable(self) -> bool:
@@ -221,14 +236,15 @@ return 1
         self._daily: dict[str, tuple[str, int]] = {}
         self._availability = availability or RedisAvailability()
 
-    def _bucket_key(self, key: str) -> str:
-        day = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    def _bucket_key(self, key: str, day: str | None = None) -> str:
+        day = day or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
         return f"{key}:{day}"
 
     async def try_consume(self, key: str, tokens: int) -> bool:
-        usage_key = self._bucket_key(key)
+        now = dt.datetime.now(dt.timezone.utc)
+        day = now.strftime("%Y-%m-%d")
+        usage_key = f"{key}:{day}"
         if self._redis_client is not None and self._availability.allow_attempt():
-            now = dt.datetime.now(dt.timezone.utc)
             expires_at = int((now + dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
             try:
                 result = await self._redis_client.eval(
@@ -244,7 +260,6 @@ return 1
             else:
                 self._availability.record_success()
                 return bool(result)
-        day = usage_key.rsplit(":", 1)[-1]
         current_day, used = self._daily.get(key, (day, 0))
         if current_day != day:
             used = 0

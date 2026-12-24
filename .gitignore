@@ -8,3 +8,5 @@ project-specification.txt
 
 # Docker
 .docker/
+# Local tooling / agent state (never commit)
+.claude/

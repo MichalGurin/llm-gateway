@@ -15,7 +15,9 @@ from app.gateway.models import (
 )
 from app.gateway.providers import ProviderError
 from app.gateway.service import GatewayService
+from app.gateway.streaming import content_frame, done_frame, final_frame
 from app.api.auth import require_api_key
+from app.middleware.logging import logger
 
 router = APIRouter()
 
@@ -32,38 +34,31 @@ async def _sse_stream(
     try:
         async for chunk in service.stream_prepared_completion(payload, safe_messages):
             if chunk.type == "content":
-                frame = {
-                    "id": response_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"content": chunk.text}, "finish_reason": None}],
-                }
-                yield f"data: {json.dumps(frame)}\n\n".encode()
+                yield content_frame(chunk, response_id=response_id, created=created, model=model).encode()
             elif chunk.type == "usage":
-                frame = {
-                    "id": response_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
-                    "usage": chunk.usage.model_dump() if chunk.usage is not None else None,
-                }
-                yield f"data: {json.dumps(frame)}\n\n".encode()
+                yield final_frame(
+                    response_id=response_id, created=created, model=model,
+                    usage=chunk.usage, finish_reason=None,
+                ).encode()
             elif chunk.type == "done":
-                frame = {
-                    "id": response_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
-                yield f"data: {json.dumps(frame)}\n\n".encode()
-                yield b"data: [DONE]\n\n"
+                yield final_frame(response_id=response_id, created=created, model=model).encode()
+                yield done_frame().encode()
                 return
     except ProviderError:
+        # Expected upstream failure: no error-level logging, but still emit a
+        # terminal OpenAI-style error frame followed by the DONE marker.
         error = {"error": {"message": "upstream provider error", "type": "upstream_error"}}
         yield f"data: {json.dumps(error)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+        return
+    except Exception:
+        # Unexpected failure: log internally, but never leak exception details
+        # to the client; terminate the SSE stream with an error frame + DONE.
+        logger.error("sse_stream_error", exc_info=True)
+        error = {"error": {"message": "stream error", "type": "upstream_error"}}
+        yield f"data: {json.dumps(error)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+        return
 
 
 @router.post("/chat/completions", response_model=ChatCompletionResponse)

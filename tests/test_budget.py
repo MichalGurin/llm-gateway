@@ -141,13 +141,73 @@ async def test_token_bucket_retries_redis_after_fallback(monkeypatch) -> None:
             return 1
 
     now = [0.0]
-    monkeypatch.setattr("app.gateway.budget.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("app.gateway.budget.time.time", lambda: now[0])
     redis = FlakyRedis()
     bucket = TokenBucket(redis_client=redis)
     assert await bucket.try_acquire("user:1", 1, 5, 1) is True
     now[0] = 6.0
     assert await bucket.try_acquire("user:1", 1, 5, 1) is True
     assert redis.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_in_memory_bucket_uses_wall_clock_when_now_omitted(monkeypatch) -> None:
+    from app.gateway.budget import InMemoryTokenBucket
+
+    now = [1_000.0]
+    monkeypatch.setattr("app.gateway.budget.time.time", lambda: now[0])
+    bucket = InMemoryTokenBucket()
+    assert await bucket.try_acquire("user:1", needed=5, capacity=5, refill_per_sec=1) is True
+    assert await bucket.try_acquire("user:1", needed=5, capacity=5, refill_per_sec=1) is False
+    # 1 token/sec refill -> bucket is full again after 5 wall-clock seconds.
+    now[0] += 5
+    assert await bucket.try_acquire("user:1", needed=5, capacity=5, refill_per_sec=1) is True
+
+
+def test_redis_availability_default_clock_is_wall_clock(monkeypatch) -> None:
+    from app.gateway.budget import RedisAvailability
+
+    now = [1_000.0]
+    monkeypatch.setattr("app.gateway.budget.time.time", lambda: now[0])
+    availability = RedisAvailability(base_interval=5.0, max_interval=60.0)
+    availability.record_failure()
+    assert availability.allow_attempt() is False  # backing off
+    now[0] += 5
+    assert availability.allow_attempt() is True  # backoff elapsed on the wall clock
+
+
+@pytest.mark.asyncio
+async def test_fresh_keys_start_with_full_bucket(monkeypatch) -> None:
+    from app.gateway.budget import InMemoryTokenBucket
+
+    bucket = InMemoryTokenBucket()
+    # Fresh key: full bucket, granted immediately (no tokens consumed yet).
+    assert await bucket.try_acquire("user:1", needed=5, capacity=5, refill_per_sec=0, now=1_000.0) is True
+    # The exhausted key stays empty with no refill.
+    assert await bucket.try_acquire("user:1", needed=1, capacity=5, refill_per_sec=0, now=1_000.0) is False
+    # A different fresh key still starts full.
+    assert await bucket.try_acquire("user:2", needed=5, capacity=5, refill_per_sec=0, now=1_000.0) is True
+
+
+@pytest.mark.asyncio
+async def test_in_memory_fallback_refills_on_wall_clock(monkeypatch) -> None:
+    from redis.exceptions import ConnectionError
+
+    from app.gateway.budget import InMemoryTokenBucket, TokenBucket
+
+    class DeadRedis:
+        async def eval(self, *args):
+            raise ConnectionError("Redis unavailable")
+
+    now = [1_000.0]
+    monkeypatch.setattr("app.gateway.budget.time.time", lambda: now[0])
+    bucket = TokenBucket(redis_client=DeadRedis(), fallback=InMemoryTokenBucket())
+    # First call fails over to the in-memory bucket and empties it.
+    assert await bucket.try_acquire("user:1", 5, 5, 1) is True
+    assert await bucket.try_acquire("user:1", 5, 5, 1) is False
+    # Advancing wall-clock time must refill the fallback bucket (not monotonic).
+    now[0] += 5
+    assert await bucket.try_acquire("user:1", 5, 5, 1) is True
 
 
 def test_estimate_tokens() -> None:

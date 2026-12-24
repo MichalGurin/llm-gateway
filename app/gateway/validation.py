@@ -10,6 +10,7 @@ once, so transient model formatting slips heal automatically instead of
 surfacing as broken payloads to the client.
 """
 
+import hashlib
 import json
 import logging
 from typing import Any, Optional
@@ -19,6 +20,28 @@ import jsonschema
 from app.gateway.models import ChatMessage
 
 logger = logging.getLogger(__name__)
+
+# Cache of prepared schemas (validator instance + serialized schema string),
+# keyed by a stable hash of the schema. Populated lazily on first use per
+# schema so import time stays free of schema work.
+_schema_cache: dict[str, dict] = {}
+
+
+def _cached_schema(schema: dict) -> dict:
+    """Return ``{"validator": ..., "serialized": json.dumps(schema), ...}`` for ``schema``.
+
+    The entry is created on first sight of the schema and reused afterwards,
+    avoiding repeated ``validator_for`` calls and schema re-serialization.
+    """
+    key = hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+    entry = _schema_cache.get(key)
+    if entry is None:
+        entry = {
+            "validator": jsonschema.validators.validator_for(schema)(schema),
+            "serialized": json.dumps(schema),
+        }
+        _schema_cache[key] = entry
+    return entry
 
 
 def requires_valid_json(response_format: Optional[Any]) -> bool:
@@ -39,8 +62,8 @@ def response_format_schema(response_format: Optional[Any]) -> Optional[dict]:
 def _schema_violation(data: Any, schema: dict) -> Optional[str]:
     """Validate parsed JSON ``data`` against ``schema``; return the first error."""
     try:
-        validator = jsonschema.validators.validator_for(schema)
-        validator(schema).validate(data)
+        validator = _cached_schema(schema)["validator"]
+        validator.validate(data)
     except jsonschema.ValidationError as exc:
         path = "$" + "".join(
             f"[{part!r}]" if isinstance(part, str) else f"[{part}]" for part in exc.absolute_path
@@ -96,7 +119,7 @@ def build_repair_messages(
         "or markdown fences."
     )
     if schema is not None:
-        instruction += f" The JSON must match this JSON Schema: {json.dumps(schema)}"
+        instruction += f" The JSON must match this JSON Schema: {_cached_schema(schema)['serialized']}"
     return [
         *original,
         ChatMessage(role="assistant", content=malformed_content),
@@ -141,7 +164,8 @@ def json_format_instruction(response_format: Optional[Any]) -> Optional[str]:
             )
             return (
                 f"Respond with {target} matching this JSON Schema, "
-                f"with no markdown fences or explanations: {json.dumps(schema)}"
+                f"with no markdown fences or explanations: "
+                f"{_cached_schema(schema)['serialized']}"
             )
         return "Respond with a single valid JSON value and nothing else."
     return None

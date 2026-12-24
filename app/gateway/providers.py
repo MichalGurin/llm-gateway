@@ -129,6 +129,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
         self.provider_name = provider_name
+        self._auth_headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def _payload(
         self,
@@ -152,7 +153,7 @@ class OpenAICompatibleProvider(LLMProvider):
     async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
         response = await self.client.get(
             f"{self.base_url}/models",
-            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            headers=self._auth_headers,
             timeout=timeout,
         )
         return response.is_success
@@ -172,7 +173,7 @@ class OpenAICompatibleProvider(LLMProvider):
         response = await self.client.post(
             f"{self.base_url}/chat/completions",
             json=payload,
-            headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+            headers=self._auth_headers,
             timeout=timeout,
         )
         if response.status_code >= 400:
@@ -227,7 +228,7 @@ class OpenAICompatibleProvider(LLMProvider):
                 "POST",
                 f"{self.base_url}/chat/completions",
                 json=payload,
-                headers={"Authorization": f"Bearer {self.api_key}"} if self.api_key else {},
+                headers=self._auth_headers,
                 timeout=timeout,
             ) as response:
                 if response.status_code >= 400:
@@ -343,14 +344,17 @@ class AnthropicProvider(LLMProvider):
         self.anthropic_version = anthropic_version
         self.default_model = default_model
         self.timeout = timeout
+        self._health_headers = {"x-api-key": self.api_key, "anthropic-version": self.anthropic_version}
+        self._post_headers = {
+            "x-api-key": self.api_key,
+            "anthropic-version": self.anthropic_version,
+            "content-type": "application/json",
+        }
 
     async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
         response = await self.client.get(
             f"{self.base_url}/v1/models",
-            headers={
-                "x-api-key": self.api_key,
-                "anthropic-version": self.anthropic_version,
-            },
+            headers=self._health_headers,
             timeout=timeout,
         )
         return response.is_success
@@ -366,12 +370,19 @@ class AnthropicProvider(LLMProvider):
         response_format: Optional[dict] = None,
     ) -> LLMResponse:
         model = model or self.default_model
+        filtered: list[dict] = []
+        system_parts: list[str] = []
+        for m in messages:
+            if m.role == "system":
+                system_parts.append(m.content or "")
+            else:
+                filtered.append({"role": m.role, "content": m.content})
+        system_text = "\n".join(system_parts)
         payload: dict = {
             "model": model,
             "max_tokens": max_tokens or 1024,
-            "messages": [{"role": m.role, "content": m.content} for m in messages if m.role != "system"],
+            "messages": filtered,
         }
-        system_text = "\n".join(m.content or "" for m in messages if m.role == "system")
         # The Anthropic Messages API has no response_format parameter; convey the
         # JSON/Schema constraint through the system prompt instead.
         instruction = json_format_instruction(response_format)
@@ -384,11 +395,7 @@ class AnthropicProvider(LLMProvider):
         response = await self.client.post(
             f"{self.base_url}/v1/messages",
             json=payload,
-            headers={
-                "x-api-key": self.api_key,
-                "anthropic-version": self.anthropic_version,
-                "content-type": "application/json",
-            },
+            headers=self._post_headers,
             timeout=timeout,
         )
         if response.status_code >= 400:
@@ -442,12 +449,19 @@ class AnthropicProvider(LLMProvider):
     ) -> AsyncIterator[StreamChunk]:
         async def _generate() -> AsyncIterator[StreamChunk]:
             stream_model = model or self.default_model
+            filtered: list[dict] = []
+            system_parts: list[str] = []
+            for m in messages:
+                if m.role == "system":
+                    system_parts.append(m.content or "")
+                else:
+                    filtered.append({"role": m.role, "content": m.content})
+            system_text = "\n".join(system_parts)
             payload = {
                 "model": stream_model,
                 "max_tokens": max_tokens or 1024,
-                "messages": [{"role": m.role, "content": m.content} for m in messages if m.role != "system"],
+                "messages": filtered,
             }
-            system_text = "\n".join(m.content or "" for m in messages if m.role == "system")
             instruction = json_format_instruction(response_format)
             if instruction:
                 system_text = f"{system_text}\n\n{instruction}" if system_text else instruction
@@ -460,11 +474,7 @@ class AnthropicProvider(LLMProvider):
                 "POST",
                 f"{self.base_url}/v1/messages",
                 json=payload,
-                headers={
-                    "x-api-key": self.api_key,
-                    "anthropic-version": self.anthropic_version,
-                    "content-type": "application/json",
-                },
+                headers=self._post_headers,
                 timeout=timeout,
             ) as response:
                 if response.status_code >= 400:
@@ -585,14 +595,12 @@ class OpenAIEmbeddingsProvider(EmbeddingsProvider):
         self.default_model = default_model
         self.provider_name = provider_name
         self.timeout = timeout
-
-    def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        self._auth_headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     async def health_check(self, *, timeout: Optional[httpx.Timeout] = None) -> bool:
         response = await self.client.get(
             f"{self.base_url}/models",
-            headers=self._auth_headers(),
+            headers=self._auth_headers,
             timeout=timeout,
         )
         return response.is_success
@@ -608,7 +616,7 @@ class OpenAIEmbeddingsProvider(EmbeddingsProvider):
         response = await self.client.post(
             f"{self.base_url}/embeddings",
             json={"model": embeddings_model, "input": input},
-            headers=self._auth_headers(),
+            headers=self._auth_headers,
             timeout=timeout or self.timeout,
         )
         if response.status_code >= 400:

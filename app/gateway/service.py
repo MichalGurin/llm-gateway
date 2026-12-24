@@ -90,6 +90,18 @@ class GatewayService:
             base_interval=settings.REDIS_RECOVERY_BASE_SECONDS,
             max_interval=settings.REDIS_RECOVERY_MAX_SECONDS,
         )
+        # Boot-time gauge: 1 when Redis is configured and backing rate limiting
+        # and budgets, 0 when the in-memory fallback is the only backend.
+        # record_success/record_failure (budget.py) flip it as Redis fails/recovers.
+        metrics.REDIS_BACKEND_UP.set(1 if self.redis_client is not None else 0)
+        # Shared per-request timeout for upstream calls, built once at construction
+        # instead of per request. Health-check timeouts keep their own semantics.
+        self._request_timeout = httpx.Timeout(
+            connect=2.0,
+            read=float(settings.REQUEST_TIMEOUT_SECONDS),
+            write=2.0,
+            pool=5.0,
+        )
         self.bucket = bucket or TokenBucket(
             redis_client=self.redis_client,
             fallback=InMemoryTokenBucket(),
@@ -112,6 +124,18 @@ class GatewayService:
         )
         self.fallback_chain = fallback_chain or self._build_default_chain()
         self.embeddings_provider = self._build_embeddings_provider()
+        # Precomputed attribute-name map (not values) so the resolved model is
+        # still read from `self.settings` at request time: callers may adjust
+        # settings after construction. Avoids rebuilding a 3-entry dict per call.
+        self._default_model_attr = {
+            "openai": "OPENAI_DEFAULT_MODEL",
+            "anthropic": "ANTHROPIC_DEFAULT_MODEL",
+            "local": "LOCAL_MODEL",
+        }
+        # Precompute the constant default rate-limit keys once instead of
+        # rebuilding them on every request.
+        self._default_rate_limit_key = self.build_rate_limit_key("default")
+        self._default_embeddings_rate_limit_key = self.build_embeddings_rate_limit_key("default")
 
     def _wrap_resilient(self, inner) -> object:
         """Wrap a provider adapter in circuit-breaker + jittered-retry resilience."""
@@ -217,12 +241,9 @@ class GatewayService:
     def resolve_model(self, requested_model: str | None = None) -> str:
         if requested_model:
             return requested_model
-        configured_models = {
-            "openai": self.settings.OPENAI_DEFAULT_MODEL,
-            "anthropic": self.settings.ANTHROPIC_DEFAULT_MODEL,
-            "local": self.settings.LOCAL_MODEL,
-        }
-        return configured_models.get(self.settings.DEFAULT_PROVIDER) or self.settings.LOCAL_MODEL
+        settings = self.settings
+        attr = self._default_model_attr.get(settings.DEFAULT_PROVIDER)
+        return (getattr(settings, attr) if attr else None) or settings.LOCAL_MODEL
 
     def authenticate_api_key(self, supplied_key: str | None) -> str | None:
         configured_key = self.settings.GATEWAY_API_KEY
@@ -282,7 +303,7 @@ class GatewayService:
                 risk_score=decision.risk_score,
                 redactions=decision.redactions,
             )
-        key = rate_limit_key or self._default_rate_limit_key(payload)
+        key = rate_limit_key or self._default_rate_limit_key
         estimated = estimate_tokens([m.content or "" for m in decision.messages])
         reserved_tokens = estimated + completion_tokens
         if self.settings.RATE_LIMIT_ENABLED:
@@ -319,7 +340,7 @@ class GatewayService:
             model=model,
             max_tokens=max_tokens,
             temperature=temperature,
-            timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+            timeout=self._request_timeout,
             response_format=response_format,
         )
 
@@ -343,7 +364,7 @@ class GatewayService:
             model=self.resolve_model(payload.model),
             max_tokens=payload.max_tokens,
             temperature=payload.temperature,
-            timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+            timeout=self._request_timeout,
             response_format=getattr(payload, "response_format", None),
         ):
             yield chunk
@@ -415,7 +436,7 @@ class GatewayService:
             return llm_response
         completion_tokens = payload.max_tokens or self.settings.DEFAULT_MAX_COMPLETION_TOKENS
         if self.settings.RATE_LIMIT_ENABLED:
-            key = rate_limit_key or self._default_rate_limit_key(payload)
+            key = rate_limit_key or self._default_rate_limit_key
             reserved = estimate_tokens([m.content or "" for m in safe_messages]) + completion_tokens
             granted = await self.bucket.try_acquire(
                 key=key,
@@ -464,7 +485,7 @@ class GatewayService:
         """
         texts = [input] if isinstance(input, str) else list(input)
         estimated = estimate_tokens(texts)
-        key = rate_limit_key if rate_limit_key is not None else self.build_embeddings_rate_limit_key("default")
+        key = rate_limit_key if rate_limit_key is not None else self._default_embeddings_rate_limit_key
         if self.settings.RATE_LIMIT_ENABLED:
             granted = await self.bucket.try_acquire(
                 key=key,
@@ -479,7 +500,7 @@ class GatewayService:
             result = await self.embeddings_provider.create(
                 input=texts,
                 model=model,
-                timeout=httpx.Timeout(connect=2.0, read=float(self.settings.REQUEST_TIMEOUT_SECONDS), write=2.0, pool=5.0),
+                timeout=self._request_timeout,
             )
         except ProviderError:
             metrics.EMBEDDINGS_REQUESTS_TOTAL.labels(provider=getattr(self.embeddings_provider, "provider_name", self.embeddings_provider.name), outcome="error").inc()
@@ -501,6 +522,3 @@ class GatewayService:
 
     def build_embeddings_rate_limit_key(self, principal_id: str) -> str:
         return f"llm:gw:embeddings:{principal_id}"
-
-    def _default_rate_limit_key(self, payload: ChatCompletionRequest) -> str:
-        return self.build_rate_limit_key("default")
